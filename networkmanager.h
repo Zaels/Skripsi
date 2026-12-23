@@ -14,18 +14,18 @@ extern bool boxTakenStatus[7];
 // ==========================================
 // KONFIGURASI JARINGAN & ENDPOINT
 // ==========================================
-const char* WIFI_SSID     = "wg14_b3_2g";
-const char* WIFI_PASSWORD = "wg14n153mgg";
+const char* WIFI_SSID     = "isissid";
+const char* WIFI_PASSWORD = "isipass";
 
 const char* NTP_SERVER          = "pool.ntp.org";
 const long  GMT_OFFSET_SEC      = 7 * 3600; // UTC+7 (WIB)
 const int   DAYLIGHT_OFFSET_SEC = 0;
 
 // URL Webhook n8n Production
-const char* N8N_WEBHOOK_URL = "https://scrutable-georgianne-squirtingly.ngrok-free.dev/webhook/b879c21e-8a13-4fcc-bef3-b78ce4763054";
+const char* N8N_WEBHOOK_URL = "urlwebhookn8n";
 
 // URL Google Apps Script Deployment
-const char* APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbw0YXlKOukArbcOq414OUrXVLcJAFs32o5rOgEpC1A03Iyj9vqt_IfEcPTRAJhxJBmO/exec";
+const char* APPS_SCRIPT_URL = "urlappscript";
 const char* ID_PASIEN       = "PASIEN-01";
 
 // --- VARIABEL JADWAL ---

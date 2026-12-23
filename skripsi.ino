@@ -32,6 +32,13 @@ DFRobotDFPlayerMini myDFPlayer;
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 HX711 scale;
 
+
+// Parameter Medis Obat TBC
+int target_compartment = 1;            // Jadwal laci aktif default
+float baseline_dose_weight = 0.5;      // Target 1 dosis
+float tolerance = 0.1;                 // Toleransi deviasi relatif
+float min_detect_weight = 0.10;        // [BARU] Ambang deteksi minimum (g)
+
 // Kategori evaluasi dosis fisik
 enum StatusDosisFisik {
   DOSIS_BELUM_DIAMBIL,
@@ -42,13 +49,17 @@ enum StatusDosisFisik {
 bool dosis_setengah_tercatat = false;
 
 // Variabel penampung hasil pembacaan sensor
+// Di dalam struct SensorDoorResult:
 struct SensorDoorResult {
   int  pintu_terbuka = 0;              // 0 jika tertutup, 1-7 nomor kotak
   bool pintu_baru_buka = false;
   bool pintu_baru_tutup = false;
   float delta_berat = 0.0;
+  float total_terangkat = 0.0;         // [BARU]
   StatusDosisFisik status_dosis = DOSIS_BELUM_DIAMBIL;
 };
+
+
 
 SensorDoorResult dataSensor;
 
@@ -89,10 +100,6 @@ int activeOpenedCount = 0;
 int lastOpenedBox = 0;
 bool multipleDoorViolation = false;
 
-// Parameter Medis Obat TBC
-int target_compartment = 1;        // Jadwal laci aktif default
-float baseline_dose_weight = 0.5;  // Target 1 dosis
-float tolerance = 0.1;             // Toleransi deviasi relatif
 
 // Pewaktu Non-blocking (millis)
 unsigned long timerSensor = 0;
@@ -231,7 +238,7 @@ void handleDoorAndSensor() {
     dataSensor.pintu_terbuka = currentOpened;
     lastOpenedBox = currentOpened;
     pernah_multi_pintu_siklus_ini = multipleDoorViolation; // Catat kondisi awal
-    Serial.printf("[SENSOR] Pintu DIBUKA | Primary: %d | Multi: %d | Baseline: %.2f g\n", 
+    Serial.printf("[SENSOR] Pintu DIBUKA | Primary: %d | Multi: %d | Baseline: %.2f g\n",
                   currentOpened, multipleDoorViolation, baseline_weight);
   }
   // 2. Deteksi Pintu Masih Terbuka
@@ -262,7 +269,7 @@ void handleDoorAndSensor() {
       if (!sedang_menunggu_pengembalian && !pengembalian_berhasil_diselesaikan) {
         updateDisplay(statusMinum, "Menutup Kotak", "Menstabilkan...");
       }
-    } 
+    }
     else if (currentMillis - timer_stabil_tutup >= 1000) {
       proses_stabilisasi_tutup = false;
       dataSensor.pintu_baru_tutup = true; // Memicu evaluasi klinis
@@ -272,23 +279,25 @@ void handleDoorAndSensor() {
       // JIKA INI PENUTUPAN PINTU DARI PENGEMBALIAN OBAT YANG SUDAH VALID:
       if (pengembalian_berhasil_diselesaikan) {
         dataSensor.status_dosis = DOSIS_PAS;
-        dataSensor.delta_berat = baseline_dose_weight; // Kunci pada nilai target dosis sah
-        Serial.printf("[SENSOR] Penimbangan STABIL (Pasca Pengembalian Sah) | Status: DOSIS PAS | Waktu: %.2f s\n", 
+        dataSensor.delta_berat = baseline_dose_weight;     // Kunci pada nilai target dosis sah
+        dataSensor.total_terangkat = baseline_dose_weight;
+        Serial.printf("[SENSOR] Penimbangan STABIL (Pasca Pengembalian Sah) | Status: DOSIS PAS | Waktu: %.2f s\n",
                       waktu_stabilisasi_detik);
         return;
       }
 
-      // EVALUASI NORMAL (Jika bukan pasca pengembalian obat)
-      float total_massa_terangkat = akumulasi_delta_dosis + perubahan_berat;
+      // EVALUASI NORMAL & KLASIFIKASI TUNGGAL (disimpan ke dataSensor)
+      dataSensor.delta_berat = perubahan_berat;
+      dataSensor.total_terangkat = akumulasi_delta_dosis + perubahan_berat;
 
       const char* labelDosis = "";
-      if (total_massa_terangkat < 0.20) {
+      if (dataSensor.total_terangkat < min_detect_weight) {
         dataSensor.status_dosis = DOSIS_BELUM_DIAMBIL;
         labelDosis = "BELUM DIAMBIL";
-      } else if (total_massa_terangkat < (baseline_dose_weight - tolerance)) {
+      } else if (dataSensor.total_terangkat < (baseline_dose_weight - tolerance)) {
         dataSensor.status_dosis = DOSIS_KURANG;
         labelDosis = "DOSIS KURANG";
-      } else if (total_massa_terangkat > (baseline_dose_weight + tolerance + 0.005)) {
+      } else if (dataSensor.total_terangkat > (baseline_dose_weight + tolerance + 0.005)) {
         dataSensor.status_dosis = DOSIS_LEBIH;
         labelDosis = "DOSIS LEBIH";
       } else {
@@ -296,10 +305,8 @@ void handleDoorAndSensor() {
         labelDosis = "DOSIS PAS";
       }
 
-      dataSensor.delta_berat = perubahan_berat;
-
-      Serial.printf("[SENSOR] Penimbangan STABIL | Delta Sesaat: %.2f g | Akumulasi Total: %.2f g | Waktu: %.2f s | Status: %s | MultiDoor: %d\n", 
-                    dataSensor.delta_berat, total_massa_terangkat, waktu_stabilisasi_detik, labelDosis, pernah_multi_pintu_siklus_ini);
+      Serial.printf("[SENSOR] Penimbangan STABIL | Delta Sesaat: %.2f g | Akumulasi Total: %.2f g | Waktu: %.2f s | Status: %s | MultiDoor: %d\n",
+                    dataSensor.delta_berat, dataSensor.total_terangkat, waktu_stabilisasi_detik, labelDosis, pernah_multi_pintu_siklus_ini);
     }
   }
   // 5. Kondisi Siaga
@@ -318,15 +325,15 @@ void handleDoorAndSensor() {
 // Fungsi untuk menghitung selisih menit antara waktu saat ini dengan jam jadwal
 // Return: negatif jika lebih awal, positif jika terlambat
 inline int getScheduleDeviationMinutes() {
+  if (time(nullptr) < 1700000000) return 0; // Langsung keluar 0 ms jika NTP belum sinkron
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) return 0;
+  if (!getLocalTime(&timeinfo, 10)) return 0; // Timeout maksimal 10 ms
 
   int currentTotalMin = (timeinfo.tm_hour * 60) + timeinfo.tm_min;
   int scheduleTotalMin = (jadwal_jam * 60) + jadwal_menit;
   
   return currentTotalMin - scheduleTotalMin;
 }
-
 // ==========================================
 // 6. VALIDASI KLINIS & JADWAL
 // ==========================================
@@ -340,11 +347,11 @@ void handleClinicalValidation() {
 
   String statusMinum = sudah_minum_jadwal_ini ? "Sudah Minum Obat" : "Belum Minum Obat";
 
- // ====================================================================
+  // ====================================================================
   // A. PENGINGAT ALARM JADWAL & VONIS KETERLAMBATAN (> 12 JAM)
   // ====================================================================
   if (dataSensor.pintu_terbuka == 0 && !sedang_menunggu_pengembalian && !proses_stabilisasi_tutup) {
-    
+
     // ------------------------------------------------------------------
     // KONDISI 1: MASIH DALAM RENTANG 12 JAM (ALARM PENGINGAT)
     // ------------------------------------------------------------------
@@ -377,7 +384,7 @@ void handleClinicalValidation() {
           playAudio(dosis_setengah_tercatat ? 3 : 1);
         }
       }
-    } 
+    }
     // ------------------------------------------------------------------
     // KONDISI 2: MELEWATI BATAS KRITIS 12 JAM (EKSEKUSI VONIS FINAL)
     // ------------------------------------------------------------------
@@ -385,7 +392,7 @@ void handleClinicalValidation() {
       if (!webhook_terlewat_terkirim) {
         webhook_terlewat_terkirim = true;
         sudah_minum_jadwal_ini = true; // Kunci siklus hari ini agar tidak bisa diminum lagi
-        
+
         if (dosis_setengah_tercatat) {
           // Kasus: Obat diminum separuh dan sisanya tidak diambil sampai lewat 12 jam
           sendWebhookN8N("dosis_tidak_lengkap", target_compartment, dataSensor.delta_berat, "Vonis: Dosis Tidak Lengkap (>12 Jam)");
@@ -395,7 +402,7 @@ void handleClinicalValidation() {
           sendWebhookN8N("dosis_terlewat", target_compartment, 0.0, "Vonis: Dosis Terlewat Penuh (>12 Jam)");
           Serial.printf("[VONIS KLINIS] Batas 12 jam habis! Dosis Kotak %d divonis TERLEWAT.\n", target_compartment);
         }
-        
+
         playAudio(10); // Bunyikan nada peringatan pelanggaran/vonis gagal
       }
 
@@ -407,7 +414,7 @@ void handleClinicalValidation() {
           updateDisplay("Dosis Terlewat", "Lewat Batas 12 Jam", "Tunggu Jadwal Besok");
         }
       }
-    } 
+    }
     // ------------------------------------------------------------------
     // KONDISI 3: SIAGA NORMAL (Sebelum jadwal atau sudah tuntas diminum)
     // ------------------------------------------------------------------
@@ -418,6 +425,7 @@ void handleClinicalValidation() {
       }
     }
   }
+
   // ====================================================================
   // B. PERINGATAN DINI SAAT PINTU BARU DIBUKA
   // ====================================================================
@@ -437,7 +445,7 @@ void handleClinicalValidation() {
       updateDisplay(statusMinum, "PERINGATAN!", "JANGAN BUKA >1 KOTAK");
       playAudio(6);
       sendWebhookN8N("pelanggaran_pintu", dataSensor.pintu_terbuka, 0.0, "Buka >1 Kotak");
-    } 
+    }
     // 2. PRIORITAS UTAMA: Pasien SUDAH MINUM OBAT hari ini (Buka laci mana saja!)
     else if (sudah_minum_jadwal_ini) {
       updateDisplay("Sudah Minum Obat", "PERINGATAN DINI!", "Anda Baru Saja Minum");
@@ -445,19 +453,19 @@ void handleClinicalValidation() {
       timer_selesai_audio = currentMillis;
       playAudio(9); // Track 9: Audio "Anda sudah minum obat hari ini"
       sendWebhookN8N("akses_setelah_minum", dataSensor.pintu_terbuka, 0.0, "Buka Kotak Pasca Minum");
-    } 
+    }
     // 3. Pasien belum minum, tetapi jadwal sudah lewat batas kritis 12 jam
     else if (!isWithin12Hours) {
       updateDisplay("Dosis Terlewat", "PERINGATAN!", "Terlalu Dekat Besok");
       playAudio(10);
       sendWebhookN8N("buka_lewat_12jam", dataSensor.pintu_terbuka, 0.0, "Buka Laci Melewati 12 Jam");
-    } 
+    }
     // 4. Pasien belum minum dan membuka laci yang keliru (bukan jadwal hari berjalan)
     else if (dataSensor.pintu_terbuka != target_compartment) {
       updateDisplay(statusMinum, "SALAH KOTAK!", "Target: Kotak " + String(target_compartment));
       playAudio(5); // Track 5: Audio "Salah laci / kotak"
       sendWebhookN8N("salah_buka_laci", dataSensor.pintu_terbuka, 0.0, "Buka Kotak " + String(dataSensor.pintu_terbuka));
-    } 
+    }
     // 5. Pembukaan laci sah sesuai jadwal hari berjalan
     else {
       sendWebhookN8N("pintu_dibuka", dataSensor.pintu_terbuka, 0.0, "Kotak Sesuai Dibuka");
@@ -475,10 +483,10 @@ void handleClinicalValidation() {
         timerAudioPrompt = currentMillis;
         playAudio(6);
       }
-    } 
+    }
     else if (current_std_dev < 0.02) {
       if (dataSensor.pintu_terbuka != target_compartment || sudah_minum_jadwal_ini || !isWithin12Hours) {
-        if (perubahan_berat >= 0.2) {
+        if (perubahan_berat >= min_detect_weight) {
           updateDisplay(statusMinum, "JANGAN AMBIL!", "Bahaya Luar Jadwal");
           if (currentMillis - timerAudioPrompt >= 3000) {
             timerAudioPrompt = currentMillis;
@@ -487,12 +495,12 @@ void handleClinicalValidation() {
         } else {
           updateDisplay(statusMinum, "Kotak " + String(dataSensor.pintu_terbuka) + " Terbuka", "Jangan Ambil Obat!");
         }
-      } 
-    else {
+      }
+      else {
         // Hitung akumulasi jika sebelumnya sudah pernah terambil sebagian
         float total_realtime = akumulasi_delta_dosis + perubahan_berat;
 
-        if (total_realtime < 0.2) {
+        if (total_realtime < min_detect_weight) {
           updateDisplay("Belum Minum Obat", "Kotak " + String(dataSensor.pintu_terbuka) + " Terbuka", "Silakan Ambil Obat");
         } else if (total_realtime < (baseline_dose_weight - tolerance)) {
           updateDisplay("Belum Minum Obat", "OBAT KURANG!", "Total: " + String(total_realtime, 2) + "g");
@@ -516,9 +524,7 @@ void handleClinicalValidation() {
       }
     }
   }
-// ====================================================================
-  // D. EVALUASI AKHIR SAAT PINTU DITUTUP (SETELAH STABIL)
-  // ====================================================================
+
   // ====================================================================
   // D. EVALUASI AKHIR SAAT PINTU DITUTUP (SETELAH STABIL)
   // ====================================================================
@@ -584,20 +590,20 @@ void handleClinicalValidation() {
       if (dataSensor.status_dosis == DOSIS_BELUM_DIAMBIL) {
         updateDisplay(statusMinum, "MULTI-PINTU", "Tidak Ada Obat Diambil");
         sendWebhookN8N("multi_pintu_kosong", 0, 0.0, "Multi-Pintu (Tanpa Ambil Obat)");
-      } 
+      }
       else if (dataSensor.status_dosis == DOSIS_PAS) {
         sudah_minum_jadwal_ini = true; // Dosis harian pasien disahkan
         updateDisplay("Sudah Minum Obat", "DOSIS DIAMBIL", "Asal Kotak: AMBIGU");
         playAudio(2);
         sendWebhookN8N("obat_terambil_ambigu", 0, dataSensor.delta_berat, "Dosis Pas (Sumber Kotak Ambigu)");
         Serial.println(F("[KLINIS] Dosis tepat, namun sumber kotak ambigu karena buka >1 pintu!"));
-      } 
+      }
       else {
         sedang_menunggu_pengembalian = true;
         alasan_pengembalian_salah_kotak = false;
         timer_mulai_pengembalian = currentMillis;
         kotak_pengembalian = 0; // Kotak ambigu
-        playAudio(8); 
+        playAudio(8);
       }
     }
 
@@ -618,44 +624,48 @@ void handleClinicalValidation() {
 
     // ==================================================================
     // PRIORITAS 5: DALAM JADWAL SAH, BUKA LACI BENAR (KONDISI NORMAL)
+    // Langsung mengacu ke hasil klasifikasi handleDoorAndSensor()
     // ==================================================================
     else {
-      float total_terangkat = akumulasi_delta_dosis + dataSensor.delta_berat;
+      switch (dataSensor.status_dosis) {
+        case DOSIS_BELUM_DIAMBIL:
+          updateDisplay("Belum Minum Obat", "PERINGATAN!", "Obat Belum Diambil");
+          playAudio(7);
+          sendWebhookN8N("obat_!diambil", kotak, dataSensor.total_terangkat, "Obat Tidak Diambil");
+          break;
 
-      if (total_terangkat < 0.20) {
-        updateDisplay("Belum Minum Obat", "PERINGATAN!", "Obat Belum Diambil");
-        playAudio(7);
-        sendWebhookN8N("obat_!diambil", kotak, total_terangkat, "Obat Tidak Diambil");
-      } 
-      else if (total_terangkat < (baseline_dose_weight - tolerance)) {
-        dosis_setengah_tercatat = true;
-        akumulasi_delta_dosis = total_terangkat;
-        updateDisplay("Belum Minum Obat", "PERINGATAN!", "Dosis Kurang!");
-        playAudio(3);
-        sendWebhookN8N("dosis_kurang", kotak, total_terangkat, "Dosis Kurang");
-      } 
-      else if (total_terangkat > (baseline_dose_weight + tolerance)) {
-        sedang_menunggu_pengembalian = true;
-        alasan_pengembalian_salah_kotak = false;
-        timer_mulai_pengembalian = currentMillis;
-        timerAudioPrompt = currentMillis;
-        kotak_pengembalian = kotak;
-        playAudio(4);
-      } 
-      else {
-        // Rentang dosis pas (0.40 - 0.60 g)
-        sudah_minum_jadwal_ini = true;
-        dosis_setengah_tercatat = false;
-        akumulasi_delta_dosis = 0.0;
-        boxTakenStatus[kotak - 1] = true;
-        
-        updateDisplay("Sudah Minum Obat", "STATUS: SUKSES", "Kotak " + String(kotak) + " Terekam");
-        playAudio(2);
-        sendWebhookN8N("obat_terambil", kotak, total_terangkat, "DOSIS LENGKAP");
+        case DOSIS_KURANG:
+          dosis_setengah_tercatat = true;
+          akumulasi_delta_dosis = dataSensor.total_terangkat;
+          updateDisplay("Belum Minum Obat", "PERINGATAN!", "Dosis Kurang!");
+          playAudio(3);
+          sendWebhookN8N("dosis_kurang", kotak, dataSensor.total_terangkat, "Dosis Kurang");
+          break;
+
+        case DOSIS_LEBIH:
+          sedang_menunggu_pengembalian = true;
+          alasan_pengembalian_salah_kotak = false;
+          timer_mulai_pengembalian = currentMillis;
+          timerAudioPrompt = currentMillis;
+          kotak_pengembalian = kotak;
+          playAudio(4);
+          break;
+
+        case DOSIS_PAS:
+          sudah_minum_jadwal_ini = true;
+          dosis_setengah_tercatat = false;
+          akumulasi_delta_dosis = 0.0;
+          boxTakenStatus[kotak - 1] = true;
+
+          updateDisplay("Sudah Minum Obat", "STATUS: SUKSES", "Kotak " + String(kotak) + " Terekam");
+          playAudio(2);
+          sendWebhookN8N("obat_terambil", kotak, dataSensor.total_terangkat, "DOSIS LENGKAP");
+          break;
       }
     }
   }
-  /// ====================================================================
+
+  // ====================================================================
   // E. JENDELA TOLERANSI PENGEMBALIAN OBAT (15 DETIK)
   // ====================================================================
   if (sedang_menunggu_pengembalian) {
@@ -669,7 +679,7 @@ void handleClinicalValidation() {
         audio_prioritas_aktif = false;
         timerAudioPrompt = currentMillis;
       }
-    } 
+    }
     else {
       if (currentMillis - timerAudioPrompt >= 4000) {
         timerAudioPrompt = currentMillis;
@@ -694,29 +704,29 @@ void handleClinicalValidation() {
 
     // KASUS A: Pengembalian akibat salah kotak, sudah minum sebelumnya, atau lewat 12 jam (Obat dikembalikan utuh)
     if (alasan_pengembalian_salah_kotak || sudah_minum_jadwal_ini || !isWithin12Hours) {
-      if (current_std_dev < 0.02 && perubahan_berat < 0.20) {
+      if (current_std_dev < 0.02 && perubahan_berat < min_detect_weight) {
         updateDisplay(statusMinum, "TERIMA KASIH", "Obat Dikembalikan!");
         playAudio(2);
         sedang_menunggu_pengembalian = false;
         pengembalian_berhasil_diselesaikan = true;
         return;
       }
-    } 
+    }
     // KASUS B: Kelebihan tablet pada jadwal sah dikurangi kembali hingga masuk rentang dosis pas
     else {
       float total_koreksi = akumulasi_delta_dosis + perubahan_berat;
-      
-      if (current_std_dev < 0.02 && 
-          total_koreksi >= (baseline_dose_weight - tolerance) && 
+
+      if (current_std_dev < 0.02 &&
+          total_koreksi >= (baseline_dose_weight - tolerance) &&
           total_koreksi <= (baseline_dose_weight + tolerance + 0.005)) {
-        
+
         updateDisplay("Sudah Minum Obat", "TERIMA KASIH", "Dosis Sesuai!");
         playAudio(2);
         sudah_minum_jadwal_ini = true;
         dosis_setengah_tercatat = false;
         akumulasi_delta_dosis = 0.0; // Reset akumulasi
         boxTakenStatus[kotak_pengembalian - 1] = true;
-        
+
         sendWebhookN8N("obat_terambil", kotak_pengembalian, total_koreksi, "DOSIS LENGKAP");
         sedang_menunggu_pengembalian = false;
         pengembalian_berhasil_diselesaikan = true;
@@ -758,7 +768,7 @@ void handleClinicalValidation() {
         boxTakenStatus[kotak_pengembalian - 1] = true;
         dosis_setengah_tercatat = false;
         akumulasi_delta_dosis = 0.0;
-        
+
         playAudio(5); // Audio Track 5: Peringatan salah jadwal / salah kotak
         updateDisplay("Sudah Minum Obat", "SALAH JADWAL!", "Dosis Diminum");
         sendWebhookN8N("salah_jadwal_box", kotak_pengembalian, total_final_terangkat, "Salah Kotak (Dosis Diminum)");
@@ -838,8 +848,11 @@ int scanAllCompartments() {
 
 // Fungsi bantu mendapatkan string jam saat ini (HH:MM:SS)
 String getFormattedTime() {
+  if (time(nullptr) < 1700000000) {
+    return "--:--:--";
+  }
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
+  if (!getLocalTime(&timeinfo, 10)) {
     return "--:--:--";
   }
   char timeStr[12];
@@ -896,6 +909,7 @@ void updateDisplay(String line2_status_minum, String line3_aksi, String line4_al
 }
 
 void checkMidnightReset() {
+  if (time(nullptr) < 1700000000) return;
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) return;
 
